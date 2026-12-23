@@ -175,10 +175,32 @@ export function drawRetroDesktopCanvas(
     drawXpDesktopLive(ctx, width, height, snapshot, onImageLoaded);
   }
 
+  // Composite pre-rendered static CRT phosphor scanlines + curved inner bezel mask in 1 draw call
+  const overlay = getCrtOverlayCanvas(width, height);
+  if (overlay) {
+    ctx.drawImage(overlay, 0, 0);
+  }
+  ctx.restore();
+}
+
+const crtOverlayCache = new Map<string, HTMLCanvasElement>();
+
+function getCrtOverlayCanvas(width: number, height: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const key = `${width}x${height}`;
+  const cached = crtOverlayCache.get(key);
+  if (cached) return cached;
+
+  const overlay = document.createElement('canvas');
+  overlay.width = width;
+  overlay.height = height;
+  const octx = overlay.getContext('2d');
+  if (!octx) return null;
+
   // Subtle CRT phosphor scanlines
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.065)';
+  octx.fillStyle = 'rgba(0, 0, 0, 0.065)';
   for (let y = 0; y < height; y += 4) {
-    ctx.fillRect(0, y, width, 1);
+    octx.fillRect(0, y, width, 1);
   }
 
   // Tight curved CRT inner bezel corner mask matched to the 3D #141821 monitor recess
@@ -189,21 +211,23 @@ export function drawRetroDesktopCanvas(
   const bEdge = height - inset;
   const cx = width / 2;
   const cy = height / 2;
-  ctx.beginPath();
-  ctx.rect(0, 0, width, height);
-  ctx.moveTo(inset + corner, inset);
-  ctx.quadraticCurveTo(cx, inset - bow, rEdge - corner, inset);
-  ctx.quadraticCurveTo(rEdge, inset, rEdge, inset + corner);
-  ctx.quadraticCurveTo(rEdge + bow, cy, rEdge, bEdge - corner);
-  ctx.quadraticCurveTo(rEdge, bEdge, rEdge - corner, bEdge);
-  ctx.quadraticCurveTo(cx, bEdge + bow, inset + corner, bEdge);
-  ctx.quadraticCurveTo(inset, bEdge, inset, bEdge - corner);
-  ctx.quadraticCurveTo(inset - bow, cy, inset, inset + corner);
-  ctx.quadraticCurveTo(inset, inset, inset + corner, inset);
-  ctx.closePath();
-  ctx.fillStyle = '#141821';
-  ctx.fill('evenodd');
-  ctx.restore();
+  octx.beginPath();
+  octx.rect(0, 0, width, height);
+  octx.moveTo(inset + corner, inset);
+  octx.quadraticCurveTo(cx, inset - bow, rEdge - corner, inset);
+  octx.quadraticCurveTo(rEdge, inset, rEdge, inset + corner);
+  octx.quadraticCurveTo(rEdge + bow, cy, rEdge, bEdge - corner);
+  octx.quadraticCurveTo(rEdge, bEdge, rEdge - corner, bEdge);
+  octx.quadraticCurveTo(cx, bEdge + bow, inset + corner, bEdge);
+  octx.quadraticCurveTo(inset, bEdge, inset, bEdge - corner);
+  octx.quadraticCurveTo(inset - bow, cy, inset, inset + corner);
+  octx.quadraticCurveTo(inset, inset, inset + corner, inset);
+  octx.closePath();
+  octx.fillStyle = '#141821';
+  octx.fill('evenodd');
+
+  crtOverlayCache.set(key, overlay);
+  return overlay;
 }
 
 function drawXpBlueShell(ctx: CanvasRenderingContext2D, width: number, height: number): void {

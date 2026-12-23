@@ -44,6 +44,11 @@ import { PicturesApp } from './apps/PicturesApp';
 import { ServicesApp } from './apps/ServicesApp';
 import { TerminalApp } from './apps/TerminalApp';
 
+const DESKTOP_APPS = XP_WINDOWS.filter((w) => w.onDesktop);
+const WINDOW_CONFIG_BY_ID = new Map<XpWindowId, XpWindowConfig>(
+  XP_WINDOWS.map((w) => [w.id, w]),
+);
+
 interface XpDesktopProps {
   active: boolean;
   lang: Lang;
@@ -129,43 +134,56 @@ export function XpDesktop({
   }, []);
 
   const activeWindowId = getTopVisibleWindowId(openWindows);
-  const desktopApps = XP_WINDOWS.filter((w) => w.onDesktop);
+  const desktopApps = DESKTOP_APPS;
+  const lastNotepadSentRef = useRef(notepadText);
 
   // Sync live desktop & open window state up to the 3D CRT monitor canvas texture
+  // (debounce rapid Notepad keystrokes while active, flush immediately on structural changes or exit)
   useEffect(() => {
     if (!onSnapshotChange) return;
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
-    onSnapshotChange({
-      powerState: 'desktop',
-      loggedIn: true,
-      lang,
-      viewportWidth: vw,
-      viewportHeight: vh,
-      startOpen,
-      activeWindowId,
-      openWindows: openWindows.map((win) => {
-        const cfg = XP_WINDOWS.find((w) => w.id === win.id);
-        const rect = windowRects[win.id] ?? {
-          x: cfg?.initPositionX ?? 120,
-          y: cfg?.initPositionY ?? 60,
-          width: cfg?.initWidth ?? 560,
-          height: cfg?.initHeight ?? 400,
-        };
-        return {
-          id: win.id,
-          minimized: win.minimized,
-          maximized: win.maximized,
-          zIndex: win.zIndex,
-          rect,
-        };
-      }),
-      notepadText,
-      selectedProjectId: selectedProject?.id ?? null,
-      selectedServiceId: selectedService?.id ?? null,
-      activeDoc,
-    });
+    const emit = () => {
+      lastNotepadSentRef.current = notepadText;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+      onSnapshotChange({
+        powerState: 'desktop',
+        loggedIn: true,
+        lang,
+        viewportWidth: vw,
+        viewportHeight: vh,
+        startOpen,
+        activeWindowId,
+        openWindows: openWindows.map((win) => {
+          const cfg = WINDOW_CONFIG_BY_ID.get(win.id);
+          const rect = windowRects[win.id] ?? {
+            x: cfg?.initPositionX ?? 120,
+            y: cfg?.initPositionY ?? 60,
+            width: cfg?.initWidth ?? 560,
+            height: cfg?.initHeight ?? 400,
+          };
+          return {
+            id: win.id,
+            minimized: win.minimized,
+            maximized: win.maximized,
+            zIndex: win.zIndex,
+            rect,
+          };
+        }),
+        notepadText,
+        selectedProjectId: selectedProject?.id ?? null,
+        selectedServiceId: selectedService?.id ?? null,
+        activeDoc,
+      });
+    };
+
+    const onlyNotepadChanged = active && notepadText !== lastNotepadSentRef.current;
+    if (onlyNotepadChanged) {
+      const timer = window.setTimeout(emit, 180);
+      return () => window.clearTimeout(timer);
+    }
+    emit();
   }, [
+    active,
     onSnapshotChange,
     lang,
     startOpen,

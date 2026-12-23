@@ -18,6 +18,11 @@ import {
   drawRetroDesktopCanvas,
   type XpMonitorSnapshot,
 } from './retroDesktopCanvas';
+import { mergeStaticGroupMeshes } from './mergeStaticMeshes';
+import {
+  detectPerformanceProfile,
+  type DevicePerformanceProfile,
+} from '../utils/devicePerformance';
 
 export type InteractionKey =
   | 'monitor'
@@ -98,6 +103,8 @@ export interface WorkspaceSceneController {
   paperLink(uv: THREE.Vector2): 'next' | 'prev' | null;
   setLanguage(lang: Lang): void;
   setMonitorSnapshot(snapshot: XpMonitorSnapshot): void;
+  setMonitorCanvasPaused(paused: boolean): void;
+  consumeShadowDirty(): boolean;
   update(nowSec: number, reducedMotion: boolean): void;
   dispose(): void;
 }
@@ -106,13 +113,20 @@ export function buildWorkspaceScene(
   scene: THREE.Scene,
   renderer: THREE.WebGLRenderer,
   initialLang: Lang,
-  isSoftwareGl: boolean,
+  perfOrSoftwareGl: boolean | DevicePerformanceProfile,
   onAssetLoaded?: () => void,
 ): WorkspaceSceneController {
+  const perfProfile: DevicePerformanceProfile =
+    typeof perfOrSoftwareGl === 'boolean'
+      ? detectPerformanceProfile({
+          glRendererName: perfOrSoftwareGl ? 'SwiftShader' : '',
+          devicePixelRatio: 1,
+        })
+      : perfOrSoftwareGl;
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();
-  const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const maxAniso = Math.min(perfProfile.maxAnisotropy, renderer.capabilities.getMaxAnisotropy());
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     geometries.add(g);
@@ -137,15 +151,15 @@ export function buildWorkspaceScene(
   const keyLight = new THREE.DirectionalLight(0xfff9ec, 0);
   keyLight.position.set(-4.6, 7.2, 4.8);
   keyLight.castShadow = true;
-  const shadowSize = isSoftwareGl ? 1024 : 2048;
+  const shadowSize = perfProfile.shadowMapSize;
   keyLight.shadow.mapSize.set(shadowSize, shadowSize);
-  keyLight.shadow.camera.near = 0.1;
-  keyLight.shadow.camera.far = 16;
-  keyLight.shadow.camera.left = -2.7;
-  keyLight.shadow.camera.right = 2.7;
-  keyLight.shadow.camera.top = 2.7;
-  keyLight.shadow.camera.bottom = -2.7;
-  keyLight.shadow.normalBias = 0.006;
+  keyLight.shadow.camera.near = 3.5;
+  keyLight.shadow.camera.far = 14.5;
+  keyLight.shadow.camera.left = -2.35;
+  keyLight.shadow.camera.right = 2.35;
+  keyLight.shadow.camera.top = 2.35;
+  keyLight.shadow.camera.bottom = -2.35;
+  keyLight.shadow.normalBias = 0.004;
   keyLight.shadow.bias = -0.00015;
   keyLight.shadow.radius = 1;
   keyLight.shadow.intensity = 0.96;
@@ -153,9 +167,9 @@ export function buildWorkspaceScene(
   scene.add(keyLight.target);
   scene.add(keyLight);
 
-  // 3-step cel/toon gradient map matching jonatanrobin.com ([62, 164, 255])
+  // 3-step cel/toon gradient map: 0 dark floor keeps back-facing edges (like desk +X side) uniform cobalt with zero double-shadow banding
   const toonGrad = trackTex(
-    new THREE.DataTexture(new Uint8Array([62, 164, 255]), 3, 1, THREE.RedFormat),
+    new THREE.DataTexture(new Uint8Array([0, 164, 255]), 3, 1, THREE.RedFormat),
   );
   toonGrad.minFilter = THREE.NearestFilter;
   toonGrad.magFilter = THREE.NearestFilter;
@@ -328,13 +342,32 @@ export function buildWorkspaceScene(
   deskFrontLine.raycast = () => {};
 
   // Left & Right Drawer Pedestals (4 drawers each, slim rectangular U-bar metal pulls, open center knee-well)
+  const pedestalShadowCoreMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: INK_HEX,
+      shadowSide: THREE.FrontSide,
+    }),
+  );
+
   const buildPedestal = (cx: number, sideName: string) => {
     const ped = new THREE.Group();
     ped.name = `pedestal_${sideName}`;
     deskGroup.add(ped);
 
-    // Pedestal outer cabinet body seated flush on floor and sealed tightly into underside of tabletop (zero light-leak seam)
-    addRBox(ped, [0.33, 0.572, 0.60], [cx, 0.315, -0.065], mat.desktop, 0.003, 0.0024);
+    // Pedestal outer cabinet body embedded cleanly 10mm below floorDisc (y=0.029 -> bottom y=0.019) so rounded bottom bevel never creates a white floor-seam gap, and sealed tightly into underside of tabletop (top y=0.601)
+    addRBox(ped, [0.33, 0.582, 0.60], [cx, 0.310, -0.065], mat.desktop, 0.003, 0.0024);
+
+    // Enclosed FrontSide shadow-blocker core inset 2mm inside cabinet so BackSide shadow culling never peter-pans white floor flecks along the pedestal's +X / -Z base seam
+    const shadowCore = addMesh(
+      ped,
+      new THREE.BoxGeometry(0.326, 0.578, 0.596),
+      pedestalShadowCoreMat,
+      [cx, 0.308, -0.065],
+      undefined,
+      true,
+      false,
+    );
+    shadowCore.raycast = () => {};
 
     // 4 stacked drawer faces + slim U-shaped rectangular pulls matching reference
     const drawerCount = 4;
@@ -831,12 +864,27 @@ export function buildWorkspaceScene(
 
   let monitorSnapshot: XpMonitorSnapshot = createInitialMonitorSnapshot(initialLang);
   syncMonitorLed(monitorSnapshot.powerState);
+  let monitorCanvasPaused = false;
+  let monitorScreenDirty = false;
+  let lastClockStamp = '';
   let pendingImageRedraw = false;
+  const getClockStamp = () => {
+    const d = new Date();
+    return `${d.getHours()}:${d.getMinutes()}`;
+  };
   const scheduleImageRedraw = () => {
+    if (monitorCanvasPaused) {
+      monitorScreenDirty = true;
+      return;
+    }
     if (pendingImageRedraw) return;
     pendingImageRedraw = true;
     window.setTimeout(() => {
       pendingImageRedraw = false;
+      if (monitorCanvasPaused) {
+        monitorScreenDirty = true;
+        return;
+      }
       redrawScreen();
       onAssetLoaded?.();
     }, 16);
@@ -850,10 +898,19 @@ export function buildWorkspaceScene(
       scheduleImageRedraw,
     );
     screenTex.needsUpdate = true;
+    monitorScreenDirty = false;
+    lastClockStamp = getClockStamp();
   };
   let lastBootRedrawSec = 0;
   redrawScreen();
-  const screenClockTimer = window.setInterval(redrawScreen, 15000);
+  const screenClockTimer = window.setInterval(() => {
+    if (monitorCanvasPaused || document.hidden) return;
+    if (monitorSnapshot.powerState !== 'desktop' || !monitorSnapshot.loggedIn) return;
+    const stamp = getClockStamp();
+    if (stamp !== lastClockStamp) {
+      redrawScreen();
+    }
+  }, 15000);
 
   // Authentic 3D spherical curved CRT glass tube (19.2mm bubble dome curving smoothly back into the 2.8cm bezel pocket)
   const screenGeo = buildCurvedCrtSurface(0.275, 0.219, 0.0192, 32, 26);
@@ -1980,7 +2037,31 @@ export function buildWorkspaceScene(
   });
   tagInteraction(plantGroup, 'plant');
 
-  // Collect raycast interactables cleanly
+  // Losslessly batch static assemblies into far fewer draw calls while keeping visual output 100% identical
+  const mergeOptsBase = {
+    onGeometryCreated: (g: THREE.BufferGeometry) => {
+      geometries.add(g);
+    },
+    onGeometryRetired: (g: THREE.BufferGeometry) => {
+      geometries.delete(g);
+      g.dispose();
+    },
+  };
+  mergeStaticGroupMeshes(deskGroup, mergeOptsBase);
+  mergeStaticGroupMeshes(chairGroup, mergeOptsBase);
+  mergeStaticGroupMeshes(computerGroup, {
+    ...mergeOptsBase,
+    exclude: new Set<THREE.Object3D>([screenMesh, glassSheenMesh, monitorPowerLed]),
+  });
+  mergeStaticGroupMeshes(lampGroup, mergeOptsBase);
+  mergeStaticGroupMeshes(frameGroup, {
+    ...mergeOptsBase,
+    exclude: new Set<THREE.Object3D>([framePhotoMesh]),
+  });
+  mergeStaticGroupMeshes(diskGroup, mergeOptsBase);
+  mergeStaticGroupMeshes(foliageGroup, mergeOptsBase);
+
+  // Collect raycast interactables cleanly (after static batching so raycaster tests far fewer meshes)
   const interactables: THREE.Object3D[] = [];
   root.traverse((obj) => {
     if (obj instanceof THREE.Mesh && obj.userData.interaction) {
@@ -1988,11 +2069,16 @@ export function buildWorkspaceScene(
     }
   });
 
-  // Nudge timers
+  // Nudge timers & on-demand shadow-map dirty tracking
   let coffeeNudgeAt = -10;
   let pencilNudgeAt = -10;
   let plantNudgeAt = -10;
   let keyboardNudgeAt = -10;
+  let shadowDirty = true;
+  let wasCoffeeMoving = false;
+  let wasPencilMoving = false;
+  let wasPlantMoving = false;
+  let wasTypingMoving = false;
   const pencilBaseZ = pencilGroup.rotation.z;
 
   return {
@@ -2016,15 +2102,19 @@ export function buildWorkspaceScene(
     },
     nudgeCoffee(nowSec: number) {
       coffeeNudgeAt = nowSec;
+      shadowDirty = true;
     },
     nudgePencil(nowSec: number) {
       pencilNudgeAt = nowSec;
+      shadowDirty = true;
     },
     nudgePlant(nowSec: number) {
       plantNudgeAt = nowSec;
+      shadowDirty = true;
     },
     nudgeKeyboard(nowSec: number) {
       keyboardNudgeAt = nowSec;
+      shadowDirty = true;
     },
     lampIsLit: () => lampLit,
     toggleLamp() {
@@ -2043,6 +2133,7 @@ export function buildWorkspaceScene(
       flipFrom = activePage;
       flipTo = next;
       flipping = true;
+      shadowDirty = true;
       flipStartSec = performance.now() / 1000;
       const incoming = flipTo === 0 ? pageA : pageB;
       const outgoing = flipFrom === 0 ? pageA : pageB;
@@ -2058,13 +2149,33 @@ export function buildWorkspaceScene(
       bioMatB.map = texB;
       bioMatB.needsUpdate = true;
       monitorSnapshot = { ...monitorSnapshot, lang };
-      redrawScreen();
+      if (monitorCanvasPaused) {
+        monitorScreenDirty = true;
+      } else {
+        redrawScreen();
+      }
     },
     setMonitorSnapshot(snapshot: XpMonitorSnapshot) {
       monitorSnapshot = snapshot;
       syncMonitorLed(snapshot.powerState);
+      if (monitorCanvasPaused) {
+        monitorScreenDirty = true;
+        return;
+      }
       redrawScreen();
       onAssetLoaded?.();
+    },
+    setMonitorCanvasPaused(paused: boolean) {
+      if (monitorCanvasPaused === paused) return;
+      monitorCanvasPaused = paused;
+      if (!paused && monitorScreenDirty) {
+        redrawScreen();
+      }
+    },
+    consumeShadowDirty() {
+      const dirty = shadowDirty;
+      shadowDirty = false;
+      return dirty;
     },
     update(nowSec: number, reducedMotion: boolean) {
       // Paper hover fan & 1.0s 3D sliding page-flip choreography
@@ -2077,14 +2188,17 @@ export function buildWorkspaceScene(
           top.group.rotation.set(0, 0.045 * paperHoverCurrent, 0);
           bot.group.position.set(-0.003 * paperHoverCurrent, lowerSheetY + 0.0025 * paperHoverCurrent, 0);
           bot.group.rotation.set(0, -0.035 * paperHoverCurrent, 0);
+          shadowDirty = true;
         } else if (paperHoverCurrent > 0) {
           paperHoverCurrent = 0;
           top.group.position.set(0, upperSheetY, 0);
           top.group.rotation.set(0, 0, 0);
           bot.group.position.set(0, lowerSheetY, 0);
           bot.group.rotation.set(0, 0, 0);
+          shadowDirty = true;
         }
       } else {
+        shadowDirty = true;
         const outSheet = flipFrom === 0 ? pageA : pageB;
         const inSheet = flipTo === 0 ? pageA : pageB;
         const p = reducedMotion ? 1 : Math.min(1, Math.max(0, nowSec - flipStartSec));
@@ -2126,7 +2240,12 @@ export function buildWorkspaceScene(
       if (reducedMotion) return;
 
       // Keep 3D CRT Windows XP boot loading bar smoothly animating while zoomed out
-      if (monitorSnapshot.powerState === 'boot-2' && nowSec - lastBootRedrawSec >= 0.04) {
+      if (
+        !monitorCanvasPaused &&
+        !document.hidden &&
+        monitorSnapshot.powerState === 'boot-2' &&
+        nowSec - lastBootRedrawSec >= perfProfile.bootRedrawIntervalSec
+      ) {
         lastBootRedrawSec = nowSec;
         redrawScreen();
       }
@@ -2136,26 +2255,43 @@ export function buildWorkspaceScene(
 
       // Damped coffee mug wobble
       const ct = nowSec - coffeeNudgeAt;
-      coffeeGroup.rotation.z =
-        ct >= 0 && ct < 1 ? Math.sin(ct * Math.PI * 5) * Math.exp(-5 * ct) * 0.065 : 0;
+      const coffeeMoving = ct >= 0 && ct < 1;
+      if (coffeeMoving) {
+        coffeeGroup.rotation.z = Math.sin(ct * Math.PI * 5) * Math.exp(-5 * ct) * 0.065;
+        shadowDirty = true;
+      } else if (wasCoffeeMoving) {
+        coffeeGroup.rotation.z = 0;
+        shadowDirty = true;
+      }
+      wasCoffeeMoving = coffeeMoving;
 
       // Damped pencil wobble
       const pt = nowSec - pencilNudgeAt;
-      pencilGroup.rotation.z =
-        pt >= 0 && pt < 1
-          ? pencilBaseZ + Math.sin(pt * Math.PI * 5) * Math.exp(-4 * pt) * 0.12
-          : pencilBaseZ;
+      const pencilMoving = pt >= 0 && pt < 1;
+      if (pencilMoving) {
+        pencilGroup.rotation.z =
+          pencilBaseZ + Math.sin(pt * Math.PI * 5) * Math.exp(-4 * pt) * 0.12;
+        shadowDirty = true;
+      } else if (wasPencilMoving) {
+        pencilGroup.rotation.z = pencilBaseZ;
+        shadowDirty = true;
+      }
+      wasPencilMoving = pencilMoving;
 
       // Damped plant sway
       const plt = nowSec - plantNudgeAt;
-      if (plt >= 0 && plt < 1.2) {
+      const plantMoving = plt >= 0 && plt < 1.2;
+      if (plantMoving) {
         const env = Math.exp(-3.5 * plt);
         foliageGroup.rotation.z = Math.sin(plt * Math.PI * 4) * env * 0.08;
         foliageGroup.rotation.x = Math.sin(plt * Math.PI * 3) * env * 0.04;
-      } else {
+        shadowDirty = true;
+      } else if (wasPlantMoving) {
         foliageGroup.rotation.z = 0;
         foliageGroup.rotation.x = 0;
+        shadowDirty = true;
       }
+      wasPlantMoving = plantMoving;
 
       // Audio-synchronized 9-stroke mechanical typing animation (matched to /sounds/keyboard.mp3)
       // Keep kbGroup & kbFootprint strictly planted on the desk so shadows never clip or z-fight
@@ -2166,12 +2302,16 @@ export function buildWorkspaceScene(
           const drop = typing.keyDrops[keyId] ?? 0;
           keyObj.position.y = keyObj.userData.baseY - drop;
         });
-      } else {
+        shadowDirty = true;
+        wasTypingMoving = true;
+      } else if (wasTypingMoving) {
         animatedKeyMap.forEach((keyObj) => {
           if (keyObj.position.y !== keyObj.userData.baseY) {
             keyObj.position.y = keyObj.userData.baseY;
           }
         });
+        shadowDirty = true;
+        wasTypingMoving = false;
       }
     },
     dispose() {

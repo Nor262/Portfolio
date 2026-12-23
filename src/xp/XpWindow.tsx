@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useRef,
   useState,
@@ -37,7 +38,7 @@ interface XpWindowProps {
   children: ReactNode;
 }
 
-export function XpWindow({
+export const XpWindow = memo(function XpWindow({
   config,
   lang,
   isActive,
@@ -94,20 +95,31 @@ export function XpWindow({
     origH: number;
   } | null>(null);
 
+  const posRef = useRef(pos);
+  posRef.current = pos;
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
+  const moveRafRef = useRef(0);
+  const pendingPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth <= 768);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      cancelAnimationFrame(moveRafRef.current);
+      window.removeEventListener('resize', onResize);
+    };
   }, []);
 
   const isFull = maximized || isMobile;
 
   // Report live geometry so the zoomed-out 3D CRT monitor renders exact positions & sizes
+  // (only synced on mount, maximize/mobile toggle, and drag/resize end — never per-pixel during drag)
   const onRectChangeRef = useRef(onRectChange);
   onRectChangeRef.current = onRectChange;
-  useEffect(() => {
+  const emitCurrentRect = (full: boolean) => {
     if (!onRectChangeRef.current) return;
-    if (isFull && typeof window !== 'undefined') {
+    if (full && typeof window !== 'undefined') {
       onRectChangeRef.current({
         x: 0,
         y: 0,
@@ -116,13 +128,17 @@ export function XpWindow({
       });
     } else {
       onRectChangeRef.current({
-        x: pos.x,
-        y: pos.y,
-        width: size.width,
-        height: size.height,
+        x: posRef.current.x,
+        y: posRef.current.y,
+        width: sizeRef.current.width,
+        height: sizeRef.current.height,
       });
     }
-  }, [isFull, pos.x, pos.y, size.width, size.height]);
+  };
+
+  useEffect(() => {
+    emitCurrentRect(isFull);
+  }, [isFull]);
 
   const startPointer =
     (mode: 'drag' | 'right' | 'bottom' | 'corner') =>
@@ -135,43 +151,65 @@ export function XpWindow({
         mode,
         startX: e.clientX,
         startY: e.clientY,
-        origX: pos.x,
-        origY: pos.y,
-        origW: size.width,
-        origH: size.height,
+        origX: posRef.current.x,
+        origY: posRef.current.y,
+        origW: sizeRef.current.width,
+        origH: sizeRef.current.height,
       };
     };
 
-  const onPointerMove = (e: ReactPointerEvent<HTMLElement>) => {
+  const applyPendingPointer = () => {
+    moveRafRef.current = 0;
     const d = dragRef.current;
-    if (!d) return;
-    const dx = e.clientX - d.startX;
-    const dy = e.clientY - d.startY;
+    const pt = pendingPointerRef.current;
+    if (!d || !pt) return;
+    const dx = pt.clientX - d.startX;
+    const dy = pt.clientY - d.startY;
     if (d.mode === 'drag') {
       const maxX = Math.max(40, window.innerWidth - 180);
       const maxY = Math.max(40, window.innerHeight - 120);
-      setPos({
+      const nextPos = {
         x: Math.max(0, Math.min(maxX, d.origX + dx)),
         y: Math.max(0, Math.min(maxY, d.origY + dy)),
-      });
+      };
+      posRef.current = nextPos;
+      setPos(nextPos);
     } else {
-      const maxW = Math.max(config.minWidth, window.innerWidth - pos.x - 40);
-      const maxH = Math.max(config.minHeight, window.innerHeight - pos.y - 76);
-      setSize((prev) => ({
+      const maxW = Math.max(config.minWidth, window.innerWidth - posRef.current.x - 40);
+      const maxH = Math.max(config.minHeight, window.innerHeight - posRef.current.y - 76);
+      const nextSize = {
         width:
           d.mode === 'right' || d.mode === 'corner'
             ? Math.max(config.minWidth, Math.min(maxW, d.origW + dx))
-            : prev.width,
+            : sizeRef.current.width,
         height:
           d.mode === 'bottom' || d.mode === 'corner'
             ? Math.max(config.minHeight, Math.min(maxH, d.origH + dy))
-            : prev.height,
-      }));
+            : sizeRef.current.height,
+      };
+      sizeRef.current = nextSize;
+      setSize(nextSize);
+    }
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLElement>) => {
+    if (!dragRef.current) return;
+    pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (!moveRafRef.current) {
+      moveRafRef.current = requestAnimationFrame(applyPendingPointer);
     }
   };
 
   const endPointer = () => {
-    dragRef.current = null;
+    if (moveRafRef.current) {
+      cancelAnimationFrame(moveRafRef.current);
+      applyPendingPointer();
+    }
+    if (dragRef.current) {
+      dragRef.current = null;
+      pendingPointerRef.current = null;
+      emitCurrentRect(isFull);
+    }
   };
 
   const style: CSSProperties = isFull
@@ -467,4 +505,4 @@ export function XpWindow({
       )}
     </section>
   );
-}
+});

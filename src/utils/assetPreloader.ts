@@ -353,17 +353,23 @@ export function ensureWelcomeFontReady(maxWaitMs = 280): Promise<void> {
   ]);
 }
 
+export interface PreloadConcurrencyConfig {
+  tier1Concurrency?: number;
+  tier2Concurrency?: number;
+  tier2ChunkSize?: number;
+}
+
 /**
  * Eagerly preload and decode all Tier 1 Windows XP desktop/chrome assets and fonts.
  * Safe to call multiple times (returns the shared promise).
  */
-export function preloadCriticalXpAssets(): Promise<void> {
+export function preloadCriticalXpAssets(concurrency = 6): Promise<void> {
   if (typeof window === 'undefined') return Promise.resolve();
   if (!tier1Promise) {
     preloadXpSystemAudio();
     tier1Promise = Promise.all([
       preloadXpFonts(),
-      preloadBatch(getTier1XpAssets(), 8),
+      preloadBatch(getTier1XpAssets(), Math.max(1, concurrency)),
     ]).then(() => undefined);
   }
   return tier1Promise;
@@ -375,9 +381,9 @@ function scheduleIdle(cb: () => void): void {
     requestIdleCallback?: (fn: () => void, opts?: { timeout: number }) => number;
   }).requestIdleCallback;
   if (typeof ric === 'function') {
-    ric(cb, { timeout: 1200 });
+    ric(cb, { timeout: 1400 });
   } else {
-    window.setTimeout(cb, 120);
+    window.setTimeout(cb, 140);
   }
 }
 
@@ -385,18 +391,19 @@ function scheduleIdle(cb: () => void): void {
  * Gently preload Tier 2 app assets in small idle chunks so opening any XP app
  * (My Projects, My CV, Minesweeper, My Pictures, Services) feels instantaneous.
  */
-export function preloadBackgroundXpAssets(): void {
+export function preloadBackgroundXpAssets(chunkSize = 6, concurrency = 4): void {
   if (typeof window === 'undefined' || tier2Started) return;
   tier2Started = true;
   const queue = getTier2XpAssets();
-  const chunkSize = 6;
+  const safeChunk = Math.max(1, chunkSize);
+  const safeConcurrency = Math.max(1, concurrency);
   let offset = 0;
 
   const nextChunk = () => {
     if (offset >= queue.length) return;
-    const slice = queue.slice(offset, offset + chunkSize);
-    offset += chunkSize;
-    preloadBatch(slice, 6).finally(() => {
+    const slice = queue.slice(offset, offset + safeChunk);
+    offset += safeChunk;
+    preloadBatch(slice, safeConcurrency).finally(() => {
       if (offset < queue.length) {
         scheduleIdle(nextChunk);
       }
@@ -407,14 +414,25 @@ export function preloadBackgroundXpAssets(): void {
 }
 
 /**
- * Entry point called when the 3D desk mounts:
- * warms up real desk SFX + Tier 1 XP images immediately, then Tier 2 in idle time.
+ * Starts Tier 1 + Tier 2 Windows XP image/font preloading without competing with the initial 3D intro animation.
+ * Safe to call multiple times.
  */
-export function startAssetPreloading(): void {
+export function startXpAssetPreloading(config: PreloadConcurrencyConfig = {}): void {
   if (typeof window === 'undefined' || preloadingStarted) return;
   preloadingStarted = true;
-  preloadDeskSounds();
-  preloadCriticalXpAssets().finally(() => {
-    preloadBackgroundXpAssets();
+  const t1 = config.tier1Concurrency ?? 6;
+  const t2 = config.tier2Concurrency ?? 4;
+  const chunk = config.tier2ChunkSize ?? 6;
+  preloadCriticalXpAssets(t1).finally(() => {
+    preloadBackgroundXpAssets(chunk, t2);
   });
+}
+
+/**
+ * Entry point warming up desk SFX + Windows XP assets immediately.
+ */
+export function startAssetPreloading(config: PreloadConcurrencyConfig = {}): void {
+  if (typeof window === 'undefined') return;
+  preloadDeskSounds();
+  startXpAssetPreloading(config);
 }

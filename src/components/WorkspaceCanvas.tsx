@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   PORTFOLIO_PROFILE,
   UI_COPY,
@@ -15,7 +14,8 @@ import {
   createInitialMonitorSnapshot,
   type XpMonitorSnapshot,
 } from '../three/retroDesktopCanvas';
-import { startAssetPreloading } from '../utils/assetPreloader';
+import { startXpAssetPreloading } from '../utils/assetPreloader';
+import { probeBrowserPerformanceProfile } from '../utils/devicePerformance';
 import { initSoundOnFirstGesture, playSound } from '../utils/soundEngine';
 import {
   clipPolygonNearPlane,
@@ -150,6 +150,11 @@ export function WorkspaceCanvas({
     controllerRef.current?.setMonitorSnapshot(monitorSnapshot);
   }, [monitorSnapshot]);
 
+  // Pause 3D CRT canvas redraws while full-viewport Windows XP DOM covers the 3D monitor completely
+  useEffect(() => {
+    controllerRef.current?.setMonitorCanvasPaused(view === 'monitor' && phase === 'idle');
+  }, [view, phase]);
+
   // Rotating blurred top hints while in overview (until first user interaction)
   useEffect(() => {
     if (!hintReady || userInteracted || view !== 'overview' || status !== 'ready') return;
@@ -198,21 +203,22 @@ export function WorkspaceCanvas({
     if (!host) return;
 
     initSoundOnFirstGesture();
-    startAssetPreloading();
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const autoStart = shouldSkipLoading(initialMonitorOpen);
 
-    // Detect software WebGL (SwiftShader / llvmpipe) to ensure crisp frame pacing
-    const probeCanvas = document.createElement('canvas');
-    const probeGl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
-    let glRendererName = '';
-    if (probeGl) {
-      const dbg = probeGl.getExtension('WEBGL_debug_renderer_info');
-      if (dbg) {
-        glRendererName = String(probeGl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
-      }
+    // Probe device CPU/GPU tier cleanly (immediately releasing temporary probe WebGL context)
+    const perfProfile = probeBrowserPerformanceProfile();
+    const isSoftwareGl = perfProfile.isSoftwareGl;
+    const kickXpPreload = () => {
+      startXpAssetPreloading({
+        tier1Concurrency: perfProfile.tier1PreloadConcurrency,
+        tier2Concurrency: perfProfile.tier2PreloadConcurrency,
+        tier2ChunkSize: perfProfile.tier2PreloadChunkSize,
+      });
+    };
+    if (autoStart || initialMonitorOpen) {
+      kickXpPreload();
     }
-    const isSoftwareGl = /SwiftShader|llvmpipe|Software/i.test(glRendererName);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -223,17 +229,14 @@ export function WorkspaceCanvas({
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    // Static scene optimization: only re-render the shadow map when a shadow-casting object moves
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
+    renderer.setPixelRatio(perfProfile.pixelRatio);
     renderer.setSize(host.clientWidth || window.innerWidth, host.clientHeight || window.innerHeight);
     host.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-
-    // Subtle procedural environment lighting via RoomEnvironment
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
-    scene.environment = envTarget.texture;
-    pmrem.dispose();
 
     let disposed = false;
     let assetLoaded = false;
@@ -243,13 +246,14 @@ export function WorkspaceCanvas({
       scene,
       renderer,
       langRef.current,
-      isSoftwareGl,
+      perfProfile,
       () => {
         assetLoaded = true;
         requestImmediateDraw();
       },
     );
     controllerRef.current = controller;
+    controller.setMonitorCanvasPaused(initialMonitorOpen);
     controller.setMonitorSnapshot(monitorSnapshotRef.current);
 
     const camera = new THREE.PerspectiveCamera(
@@ -539,6 +543,7 @@ export function WorkspaceCanvas({
 
     const triggerEnterMonitor = (instant = false) => {
       if (viewRef.current === 'monitor' && phaseRef.current === 'idle') return;
+      kickXpPreload();
       window.clearTimeout(phaseTimer);
       const s = animStateRef.current;
       s.scrollTarget = 1;
@@ -548,6 +553,7 @@ export function WorkspaceCanvas({
         s.warpActive = false;
         s.scrollCurrent = 1;
         applyCameraAtScroll(1);
+        controller.setMonitorCanvasPaused(true);
         setEntryRect({ x: 0, y: 0, scaleX: 1, scaleY: 1 });
         viewRef.current = 'monitor';
         phaseRef.current = 'idle';
@@ -572,6 +578,7 @@ export function WorkspaceCanvas({
         s.warpActive = false;
         s.scrollCurrent = 1;
         phaseRef.current = 'idle';
+        controller.setMonitorCanvasPaused(true);
         setPhase('idle');
       }, GLASS_WARP_MS);
     };
@@ -580,6 +587,8 @@ export function WorkspaceCanvas({
       if (viewRef.current !== 'monitor' || phaseRef.current === 'leaving') return;
       window.clearTimeout(phaseTimer);
       playSound('exitMonitor');
+      // Flush any deferred Windows XP screen updates to the 3D CRT texture before rendering zoom-out warp
+      controller.setMonitorCanvasPaused(false);
       const s = animStateRef.current;
 
       if (reducedMotion) {
@@ -658,7 +667,8 @@ export function WorkspaceCanvas({
         const dist = aspect < 0.85 ? 0.52 : 0.42;
         outPos.copy(tmpCenter).addScaledVector(tmpVecA, dist);
         outPos.y -= 0.01;
-        tmpVecB.copy(tmpCenter).add(new THREE.Vector3(0, -0.015, 0));
+        tmpVecB.copy(tmpCenter);
+        tmpVecB.y -= 0.015;
         tmpMat4.lookAt(outPos, tmpVecB, WORLD_UP);
         outQuat.setFromRotationMatrix(tmpMat4);
         return;
@@ -669,7 +679,8 @@ export function WorkspaceCanvas({
         tmpVecA.set(0, 0, 1).applyQuaternion(DISK_LIFT_QUAT).normalize();
         const dist = aspect < 0.85 ? 0.34 : 0.27;
         outPos.copy(tmpCenter).addScaledVector(tmpVecA, dist);
-        tmpVecB.copy(tmpCenter).add(new THREE.Vector3(0, -0.012, 0));
+        tmpVecB.copy(tmpCenter);
+        tmpVecB.y -= 0.012;
         tmpMat4.lookAt(outPos, tmpVecB, WORLD_UP);
         outQuat.setFromRotationMatrix(tmpMat4);
       }
@@ -763,8 +774,11 @@ export function WorkspaceCanvas({
       loadProgressTimer = window.setTimeout(pollLoad, 50);
     }
 
-    // Resize listener
-    const handleResize = () => {
+    // Coalesced resize listener (at most 1 WebGL resize/render per animation frame)
+    let resizeRafId = 0;
+    const performResize = () => {
+      resizeRafId = 0;
+      if (disposed) return;
       const w = host.clientWidth || window.innerWidth;
       const h = Math.max(1, host.clientHeight || window.innerHeight);
       camera.aspect = w / h;
@@ -795,7 +809,12 @@ export function WorkspaceCanvas({
         updateLangToggleClip(true);
       }
     };
-    window.addEventListener('resize', handleResize);
+    const handleResize = () => {
+      if (!resizeRafId) {
+        resizeRafId = requestAnimationFrame(performResize);
+      }
+    };
+    window.addEventListener('resize', handleResize, { passive: true });
 
     // Wheel scroll choreography on 3D workspace
     const handleWheel = (e: WheelEvent) => {
@@ -851,7 +870,7 @@ export function WorkspaceCanvas({
     host.addEventListener('touchstart', handleTouchStart, { passive: true });
     host.addEventListener('touchmove', handleTouchMove, { passive: true });
 
-    // Pointer hover & click raycasting
+    // Pointer hover & click raycasting (coalesced to at most 1 raycast per animation frame)
     const updateNdc = (clientX: number, clientY: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
       animStateRef.current.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -860,17 +879,33 @@ export function WorkspaceCanvas({
     };
 
     let lastHoveredPaper = false;
-    const handlePointerMove = (e: PointerEvent) => {
-      if (statusRef.current !== 'ready' || viewRef.current === 'monitor') return;
-      updateNdc(e.clientX, e.clientY);
-      raycaster.setFromCamera(animStateRef.current.pointerNdc, camera);
+    let lastInteractiveHover = false;
+    let hoverRafId = 0;
+    let pendingHoverX = 0;
+    let pendingHoverY = 0;
+
+    const commitInteractiveHover = (next: boolean) => {
+      if (next !== lastInteractiveHover) {
+        lastInteractiveHover = next;
+        setIsInteractiveHover(next);
+      }
+    };
+
+    const runHoverRaycast = () => {
+      hoverRafId = 0;
+      if (disposed || statusRef.current !== 'ready' || viewRef.current === 'monitor') return;
+      const s = animStateRef.current;
+      if (!s.revealCompleted || s.focusActive || s.warpActive) return;
+
+      updateNdc(pendingHoverX, pendingHoverY);
+      raycaster.setFromCamera(s.pointerNdc, camera);
       const hits = raycaster.intersectObjects(controller.interactables, false);
       const hit = hits[0];
       const key = hit?.object.userData.interaction as InteractionKey | undefined;
 
       if (viewRef.current === 'papers') {
         const isPaperLink = key === 'papers' && hit.uv ? controller.paperLink(hit.uv) !== null : false;
-        setIsInteractiveHover(isPaperLink || key === 'papers' || key === 'pencil');
+        commitInteractiveHover(isPaperLink || key === 'papers' || key === 'pencil');
         if (lastHoveredPaper) {
           controller.hoverPaper(false);
           lastHoveredPaper = false;
@@ -884,9 +919,18 @@ export function WorkspaceCanvas({
           controller.hoverPaper(hoverPaper);
           lastHoveredPaper = hoverPaper;
         }
-        setIsInteractiveHover(Boolean(key));
+        commitInteractiveHover(Boolean(key));
       } else {
-        setIsInteractiveHover(key === 'frame' || key === 'disk');
+        commitInteractiveHover(key === 'frame' || key === 'disk');
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (statusRef.current !== 'ready' || viewRef.current === 'monitor') return;
+      pendingHoverX = e.clientX;
+      pendingHoverY = e.clientY;
+      if (!hoverRafId) {
+        hoverRafId = requestAnimationFrame(runHoverRaycast);
       }
     };
 
@@ -944,6 +988,7 @@ export function WorkspaceCanvas({
 
       switch (key) {
         case 'monitor':
+          kickXpPreload();
           playSound('pc');
           animStateRef.current.scrollTarget = 1;
           break;
@@ -1048,13 +1093,14 @@ export function WorkspaceCanvas({
     };
 
     const renderTick = () => {
-      if (disposed) return;
+      if (disposed || document.hidden) return;
       const nowMs = performance.now();
       const rawDtSec = Math.max(0.001, (nowMs - lastTickMs) / 1000);
       const dtSec = Math.min(0.05, rawDtSec);
       lastTickMs = nowMs;
       const nowSec = nowMs / 1000;
       const s = animStateRef.current;
+      let diskShadowDirty = false;
 
       // Hold off reveal while loading overlay is visible
       if (statusRef.current !== 'ready') {
@@ -1078,6 +1124,7 @@ export function WorkspaceCanvas({
         }
         if (rev.done) {
           s.revealCompleted = true;
+          kickXpPreload();
           if (!hintReadyRef.current) {
             hintReadyRef.current = true;
             setHintReady(true);
@@ -1091,13 +1138,17 @@ export function WorkspaceCanvas({
         applyCameraAtScroll(s.scrollCurrent);
       } else if (viewRef.current !== 'monitor') {
         // 2b. Smooth floppy disk lift / return animation
-        if (diskObj) {
+        if (diskObj && (s.diskLift !== s.diskTarget)) {
+          const prevLift = s.diskLift;
           const liftSpeed = reducedMotion ? 1 : 1 - Math.exp(-8 * dtSec);
           s.diskLift += (s.diskTarget - s.diskLift) * liftSpeed;
           if (Math.abs(s.diskLift - s.diskTarget) < 0.001) s.diskLift = s.diskTarget;
-          const e = easeInOutCubic(s.diskLift);
-          diskObj.position.lerpVectors(DISK_REST_POS, DISK_LIFT_POS, e);
-          diskObj.quaternion.slerpQuaternions(DISK_REST_QUAT, DISK_LIFT_QUAT, e);
+          if (s.diskLift !== prevLift) {
+            const e = easeInOutCubic(s.diskLift);
+            diskObj.position.lerpVectors(DISK_REST_POS, DISK_LIFT_POS, e);
+            diskObj.quaternion.slerpQuaternions(DISK_REST_QUAT, DISK_LIFT_QUAT, e);
+            diskShadowDirty = true;
+          }
         }
 
         // 3. Camera transitions: either Focus view (papers/frame/disk) or exact CatmullRom scroll curve
@@ -1137,6 +1188,7 @@ export function WorkspaceCanvas({
             );
           }
           if (s.scrollCurrent !== prev || s.scrollCurrent > 0 || s.scrollTarget > 0) {
+            if (s.scrollTarget > 0.05) kickXpPreload();
             applyCameraAtScroll(s.scrollCurrent);
           }
 
@@ -1151,6 +1203,9 @@ export function WorkspaceCanvas({
       let didRender = false;
       if (viewRef.current !== 'monitor' || phaseRef.current !== 'idle') {
         controller.update(nowSec, reducedMotion);
+        if (diskShadowDirty || controller.consumeShadowDirty()) {
+          renderer.shadowMap.needsUpdate = true;
+        }
         renderer.render(scene, camera);
         updateLangToggleClip();
         didRender = true;
@@ -1159,18 +1214,47 @@ export function WorkspaceCanvas({
       afterDraw(renderTick, didRender);
     };
 
-    // Initial draw so first frame is ready underneath the loading veil
+    // Pause WebGL rAF completely when browser tab is backgrounded, resume seamlessly when visible
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+        window.clearTimeout(timeoutId);
+        timeoutId = 0;
+      } else {
+        lastTickMs = performance.now();
+        if (!rafId && !timeoutId) {
+          rafId = requestAnimationFrame(renderTick);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    // Pre-compile WebGL shaders once on hardware GPUs so first interactions never stutter
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    // Initial draw so first frame & static shadow map are ready underneath the loading veil
+    renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, camera);
+    controller.consumeShadowDirty();
     updateLangToggleClip();
-    afterDraw(renderTick, true);
+    if (!document.hidden) {
+      afterDraw(renderTick, true);
+    }
 
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
+      cancelAnimationFrame(resizeRafId);
+      cancelAnimationFrame(hoverRafId);
       window.clearTimeout(timeoutId);
       window.clearTimeout(phaseTimer);
       window.clearTimeout(loadProgressTimer);
       window.clearTimeout(loadFinishTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('resize', handleResize);
       host.removeEventListener('wheel', handleWheel);
       host.removeEventListener('touchstart', handleTouchStart);
@@ -1178,7 +1262,6 @@ export function WorkspaceCanvas({
       renderer.domElement.removeEventListener('pointermove', handlePointerMove);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       controller.dispose();
-      envTarget.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === host) {
         host.removeChild(renderer.domElement);
@@ -1238,8 +1321,8 @@ export function WorkspaceCanvas({
         }`}
       />
 
-      {/* Animated Duotone Film Grain Overlay */}
-      <FilmGrain />
+      {/* Animated Duotone Film Grain Overlay (paused when fully covered by Windows XP monitor) */}
+      <FilmGrain paused={isMonitor && phase === 'idle'} />
 
       {/* Authentic Retro Cobalt Loading Screen before 3D Intro Reveal */}
       {!isReady && (

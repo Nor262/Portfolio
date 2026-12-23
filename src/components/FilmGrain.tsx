@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 
 let cachedGrainUrl: string | null = null;
 
 function getGrainTextureUrl(): string {
   if (cachedGrainUrl) return cachedGrainUrl;
   if (typeof document === 'undefined') return '';
-  const size = 256;
+  const size = 192;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -36,21 +36,35 @@ function getGrainTextureUrl(): string {
 interface FilmGrainProps {
   className?: string;
   opacity?: number;
+  paused?: boolean;
 }
 
-export function FilmGrain({ className = '', opacity }: FilmGrainProps) {
+export const FilmGrain = memo(function FilmGrain({
+  className = '',
+  opacity,
+  paused = false,
+}: FilmGrainProps) {
   const [grainUrl, setGrainUrl] = useState<string>('');
   const [tileSize, setTileSize] = useState<number>(256);
 
   useEffect(() => {
     setGrainUrl(getGrainTextureUrl());
+    let rafId = 0;
     const onResize = () => {
-      const scale = Math.max(1, Math.min(1.6, window.innerWidth / 1280));
-      setTileSize(Math.round(256 * scale));
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const scale = Math.max(1, Math.min(1.6, window.innerWidth / 1280));
+        setTileSize(Math.round(256 * scale));
+      });
     };
-    onResize();
+    const scale = Math.max(1, Math.min(1.6, window.innerWidth / 1280));
+    setTileSize(Math.round(256 * scale));
     window.addEventListener('resize', onResize, { passive: true });
-    return () => window.removeEventListener('resize', onResize);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+    };
   }, []);
 
   if (!grainUrl) return null;
@@ -63,7 +77,8 @@ export function FilmGrain({ className = '', opacity }: FilmGrainProps) {
         backgroundImage: `url(${grainUrl})`,
         backgroundSize: `${tileSize}px ${tileSize}px`,
         opacity,
+        animationPlayState: paused ? 'paused' : 'running',
       }}
     />
   );
-}
+});

@@ -161,19 +161,24 @@ export function initSoundOnFirstGesture(): void {
   preloadDeskSounds();
   if (initialized) return;
   initialized = true;
-  const unlock = () => {
-    const ctx = getCtx();
-    if (!ctx) return;
-    (Object.keys(SAMPLE_URLS) as SampleKey[]).forEach((key) => {
-      void ensureDecodedSample(ctx, key);
-    });
-  };
   const events: Array<keyof WindowEventMap> = [
     'pointerdown',
     'pointerup',
     'touchend',
     'keydown',
   ];
+  const unlock = () => {
+    const ctx = getCtx();
+    if (!ctx) return;
+    (Object.keys(SAMPLE_URLS) as SampleKey[]).forEach((key) => {
+      void ensureDecodedSample(ctx, key);
+    });
+    if (ctx.state === 'running') {
+      events.forEach((evt) => {
+        window.removeEventListener(evt, unlock, { capture: true });
+      });
+    }
+  };
   events.forEach((evt) => {
     window.addEventListener(evt, unlock, { capture: true, passive: true });
   });

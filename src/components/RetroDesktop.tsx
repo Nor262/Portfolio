@@ -344,7 +344,7 @@ export function RetroDesktop({
             <>
               <div className="crt-scanlines" aria-hidden="true" />
               <div className="crt-vignette" aria-hidden="true" />
-              <FilmGrain opacity={0.05} />
+              <FilmGrain opacity={0.05} paused={!active} />
             </>
           )}
         </div>

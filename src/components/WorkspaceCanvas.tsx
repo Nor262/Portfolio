@@ -1437,7 +1437,7 @@ export function WorkspaceCanvas({
         </div>
       )}
 
-      {/* Floating Caption positioned right below Photo Frame (Princesa) & Floppy Disk (Monkey Island) */}
+      {/* Floating Caption positioned right below Photo Frame (Colette) & Floppy Disk */}
       {isReady && !isMonitor && captionLines.length > 0 && (
         <p
           className={`ws-caption ${captionVisible ? 'ws-caption-visible' : ''}`}

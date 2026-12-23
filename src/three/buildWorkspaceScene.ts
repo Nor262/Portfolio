@@ -1432,64 +1432,122 @@ export function buildWorkspaceScene(
   poolCenter.y = POOL_PLANE_Y;
 
   const conePositions = new Float32Array((BEAM_SEGMENTS + 1) * 2 * 3);
+  const coneNormals = new Float32Array((BEAM_SEGMENTS + 1) * 2 * 3);
   const coneUvs = new Float32Array((BEAM_SEGMENTS + 1) * 2 * 2);
   const coneIndices: number[] = [];
 
   for (let i = 0; i <= BEAM_SEGMENTS; i++) {
+    const theta = (i / BEAM_SEGMENTS) * Math.PI * 2;
     const u = i / BEAM_SEGMENTS;
     const rPt = rimWorldPts[i];
     const hPt = deskHitPts[i];
     const vTop = i * 2;
     const vBot = i * 2 + 1;
 
+    // Seamless analytical outward surface normal perpendicular to the cone wall (zero UV-seam crease)
+    const radialDir = new THREE.Vector3(Math.cos(theta), 0, Math.sin(theta))
+      .applyQuaternion(shadeWorldQuat)
+      .normalize();
+    const wallNormal = radialDir.clone().addScaledVector(beamAxis, -SPREAD_TAN).normalize();
+
     conePositions[vTop * 3] = rPt.x;
     conePositions[vTop * 3 + 1] = rPt.y;
     conePositions[vTop * 3 + 2] = rPt.z;
+    coneNormals[vTop * 3] = wallNormal.x;
+    coneNormals[vTop * 3 + 1] = wallNormal.y;
+    coneNormals[vTop * 3 + 2] = wallNormal.z;
     coneUvs[vTop * 2] = u;
     coneUvs[vTop * 2 + 1] = 1;
 
     conePositions[vBot * 3] = hPt.x;
     conePositions[vBot * 3 + 1] = hPt.y;
     conePositions[vBot * 3 + 2] = hPt.z;
+    coneNormals[vBot * 3] = wallNormal.x;
+    coneNormals[vBot * 3 + 1] = wallNormal.y;
+    coneNormals[vBot * 3 + 2] = wallNormal.z;
     coneUvs[vBot * 2] = u;
     coneUvs[vBot * 2 + 1] = 0;
 
     if (i < BEAM_SEGMENTS) {
       const nextTop = (i + 1) * 2;
       const nextBot = (i + 1) * 2 + 1;
-      coneIndices.push(vTop, vBot, nextBot, vTop, nextBot, nextTop);
+      // Outward-facing winding for single-layer FrontSide volumetric envelope
+      coneIndices.push(vTop, nextBot, vBot, vTop, nextTop, nextBot);
     }
   }
 
   const clippedConeGeo = trackGeo(new THREE.BufferGeometry());
   clippedConeGeo.setAttribute('position', new THREE.BufferAttribute(conePositions, 3));
+  clippedConeGeo.setAttribute('normal', new THREE.BufferAttribute(coneNormals, 3));
   clippedConeGeo.setAttribute('uv', new THREE.BufferAttribute(coneUvs, 2));
   clippedConeGeo.setIndex(coneIndices);
-  clippedConeGeo.computeVertexNormals();
 
-  // Crisp translucent volumetric beam matching the reference's airy blue-white gradient
-  const beamCanvas = document.createElement('canvas');
-  beamCanvas.width = 4;
-  beamCanvas.height = 64;
-  const beamCtx = beamCanvas.getContext('2d')!;
-  const bGrad = beamCtx.createLinearGradient(0, 0, 0, 64);
-  bGrad.addColorStop(0, 'rgba(235, 244, 255, 0.34)');
-  bGrad.addColorStop(0.55, 'rgba(220, 236, 255, 0.19)');
-  bGrad.addColorStop(0.92, 'rgba(218, 234, 255, 0.08)');
-  bGrad.addColorStop(1, 'rgba(218, 234, 255, 0.0)');
-  beamCtx.fillStyle = bGrad;
-  beamCtx.fillRect(0, 0, 4, 64);
-  const beamTex = trackTex(new THREE.CanvasTexture(beamCanvas));
-  beamTex.colorSpace = THREE.SRGBColorSpace;
-
-  const BASE_BEAM_OPACITY = 0.96;
+  // Soft-edged volumetric beam shader: feathers grazing silhouette edges (Fresnel) and
+  // dissolves naturally when looking straight down the beam (e.g. CV/paper close-up view)
+  const BASE_BEAM_OPACITY = 0.44;
   const beamMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      map: beamTex,
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uColorTop: { value: new THREE.Color('#ebf4ff') },
+        uColorBottom: { value: new THREE.Color('#daeaff') },
+        uBeamAxis: { value: beamAxis.clone() },
+        uOpacity: { value: BASE_BEAM_OPACITY },
+      },
+      vertexShader: /* glsl */ `
+        varying float vHeight;
+        varying vec3 vViewNormal;
+        varying vec3 vViewPos;
+        varying vec3 vWorldPos;
+
+        void main() {
+          vHeight = uv.y;
+          vViewNormal = normalize(normalMatrix * normal);
+          vec4 worldPos = modelMatrix * vec4(position, 1.0);
+          vWorldPos = worldPos.xyz;
+          vec4 mvPos = viewMatrix * worldPos;
+          vViewPos = mvPos.xyz;
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColorTop;
+        uniform vec3 uColorBottom;
+        uniform vec3 uBeamAxis;
+        uniform float uOpacity;
+
+        varying float vHeight;
+        varying vec3 vViewNormal;
+        varying vec3 vViewPos;
+        varying vec3 vWorldPos;
+
+        void main() {
+          // Smooth vertical falloff: brightest at shade rim, fading softly to 0 before desk/paper
+          float bottomSoft = smoothstep(0.0, 0.24, vHeight);
+          float verticalFalloff = bottomSoft * mix(0.22, 1.0, pow(vHeight, 1.15));
+
+          // Grazing-angle Fresnel edge feathering eliminates hard straight silhouette lines
+          vec3 n = normalize(vViewNormal);
+          vec3 viewDir = normalize(-vViewPos);
+          float ndv = max(0.0, dot(n, viewDir));
+          float edgeSoft = pow(smoothstep(0.0, 0.68, ndv), 1.35);
+
+          // Gently attenuate volumetric haze when looking straight down along the beam axis (paper close-up)
+          vec3 worldViewDir = normalize(cameraPosition - vWorldPos);
+          float axialAlign = abs(dot(normalize(uBeamAxis), worldViewDir));
+          float axialFade = 1.0 - smoothstep(0.68, 0.92, axialAlign);
+
+          float alpha = uOpacity * verticalFalloff * edgeSoft * axialFade;
+          if (alpha < 0.002) discard;
+
+          vec3 col = mix(uColorBottom, uColorTop, vHeight);
+          gl_FragColor = vec4(col, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
       transparent: true,
-      opacity: BASE_BEAM_OPACITY,
       depthWrite: false,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
       fog: false,
     }),
   );
@@ -1569,7 +1627,7 @@ export function buildWorkspaceScene(
   const syncLampLights = () => {
     const activeFactor = lampLit ? currentRevealLight * currentLampBeamFactor : 0;
     lampBeamGroup.visible = lampLit && activeFactor > 0.005;
-    beamMat.opacity = BASE_BEAM_OPACITY * activeFactor;
+    beamMat.uniforms.uOpacity.value = BASE_BEAM_OPACITY * activeFactor;
     poolMat.opacity = BASE_POOL_OPACITY * activeFactor;
     lampBulbMat.color.set(lampLit ? '#fff8e2' : '#7289b8');
   };
@@ -1717,7 +1775,7 @@ export function buildWorkspaceScene(
   addInkShell(pFerrule, 0.0012);
   tagInteraction(pencilGroup, 'pencil');
 
-  // 10. FRAMED PHOTO OF PRINCESA THE CAT
+  // 10. DESK FRAMED PHOTO
   const frameGroup = new THREE.Group();
   frameGroup.name = 'photo_frame';
   frameGroup.position.set(0.30, 0.712, -0.215);
@@ -1751,7 +1809,7 @@ export function buildWorkspaceScene(
     ml.raycast = () => {};
   });
 
-  // Procedural fallback texture immediately visible while Princesa jpg loads
+  // Procedural fallback texture immediately visible while framed photo loads
   const fallbackPhotoCanvas = document.createElement('canvas');
   fallbackPhotoCanvas.width = 512;
   fallbackPhotoCanvas.height = 384;
@@ -1775,7 +1833,7 @@ export function buildWorkspaceScene(
     }),
   );
 
-  // Load generated Princesa cat illustration into the 3D frame
+  // Load desk photo into the 3D frame
   const texLoader = new THREE.TextureLoader();
   texLoader.load(
     PORTFOLIO_PROFILE.framePhotoUrl,

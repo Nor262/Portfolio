@@ -780,7 +780,7 @@ button *,
   text-shadow: 0px 1px 1px rgba(1, 1, 1, 1), 0px 0px 4px #000000;
 }
 
-/* Exact UnMugViolet/portfolio DesktopAppsLayout.vue + css/main.css active selection:
+/* Exact Windows XP portfolio DesktopAppsLayout.vue + css/main.css active selection:
    solid sea-blue drop-shadow behind semi-transparent icon + #0B61FF text label */
 .xp-icon-active {
   -webkit-filter: drop-shadow(blue 0px 0px);
@@ -791,7 +791,7 @@ button *,
   filter: opacity(0.5);
 }
 
-/* Exact UnMugViolet/portfolio XP typography helpers (with Tahoma fallback for full Vietnamese glyphs) */
+/* Exact Windows XP portfolio XP typography helpers (with Tahoma fallback for full Vietnamese glyphs) */
 .xp-font-tahoma {
   font-family: "XP Tahoma", "Tahoma", sans-serif;
 }
@@ -1145,7 +1145,7 @@ button *,
   cursor: pointer;
 }
 
-/* XP Window Titlebar & Chrome — exact UnMugViolet/portfolio tailwind.config.js & Window*.vue */
+/* XP Window Titlebar & Chrome — exact Windows XP portfolio tailwind.config.js & Window*.vue */
 .xp-titlebar-active {
   background: linear-gradient(
     rgb(0, 88, 238) 0%,
@@ -1231,7 +1231,7 @@ button *,
   );
 }
 
-/* XP Classic Taskbar — exact UnMugViolet/portfolio footer-gradient & shadows */
+/* XP Classic Taskbar — exact Windows XP portfolio footer-gradient & shadows */
 .xp-taskbar {
   background: linear-gradient(
     rgb(31, 47, 134) 0px,
@@ -1382,7 +1382,7 @@ button *,
   background: linear-gradient(to right, rgba(0, 0, 0, 0) 0%, rgb(218, 136, 74) 50%, rgba(0, 0, 0, 0) 100%);
 }
 
-/* XP Explorer Left Task Pane — exact UnMugViolet/portfolio */
+/* XP Explorer Left Task Pane — exact Windows XP portfolio */
 .xp-side-menu {
   background: linear-gradient(rgb(116, 138, 255) 0%, rgb(64, 87, 211) 100%);
 }
@@ -1404,7 +1404,7 @@ button *,
   );
 }
 
-/* Classic XP Button — exact UnMugViolet/portfolio Button.vue */
+/* Classic XP Button — exact Windows XP portfolio Button.vue */
 .xp-classic-btn {
   background: linear-gradient(180deg, #ffffff, #ecebe5 86%, #d8d0c4);
   border: 1px solid #0c327d;
